@@ -119,7 +119,18 @@ export class RestaurantsService {
     const page = Math.max(query.page ?? 1, 1);
     const limit = Math.min(Math.max(query.limit ?? 32, 1), MAX_LIMIT);
     const skip = (page - 1) * limit;
-    const order = query.order === 'asc' ? 1 : -1;
+
+    const hasCoordinates =
+      query.userLat !== undefined && query.userLon !== undefined;
+    const byDistance = query.sortBy === 'distance' && hasCoordinates;
+    // Best first by default, which for a distance means nearest first. A
+    // distance sort with no position falls back to the score, and the 'asc'
+    // sent for "nearest" would then list the worst places first.
+    const sortOrder =
+      query.sortBy === 'distance' && !byDistance
+        ? 'desc'
+        : (query.order ?? (byDistance ? 'asc' : 'desc'));
+    const order = sortOrder === 'asc' ? 1 : -1;
 
     const sortField = SORTABLE_SCORES[query.sortBy as SortField]
       ? (query.sortBy as SortField)
@@ -130,6 +141,8 @@ export class RestaurantsService {
     const orderField = (await this.hasAdjustedScores())
       ? ORDER_BY_ADJUSTED[sortField]
       : sortField;
+    // What the response reports: the order used, not the one asked for.
+    const sortedBy = byDistance ? 'distance' : sortField;
 
     const filter: mongoose.FilterQuery<RestaurantDocument> = {};
 
@@ -146,9 +159,6 @@ export class RestaurantsService {
     if (query.rating && query.rating !== 'all' && RATING_RANGES[query.rating]) {
       filter[sortField] = RATING_RANGES[query.rating];
     }
-
-    const hasCoordinates =
-      query.userLat !== undefined && query.userLon !== undefined;
 
     // ---- AI-ranked text search -----------------------------------------
     let aiRank: Map<string, number> | null = null;
@@ -170,7 +180,7 @@ export class RestaurantsService {
           .filter((id) => mongoose.Types.ObjectId.isValid(id));
 
         if (ids.length === 0) {
-          return this.emptyPage(page, sortField, query.order);
+          return this.emptyPage(page, sortedBy, sortOrder);
         }
 
         aiRank = new Map(ids.map((id, index) => [id, index]));
@@ -197,8 +207,7 @@ export class RestaurantsService {
      * *any* search and with no cap, reading the entire collection on a request
      * as ordinary as `openNow=true`. Now the in-memory path is bounded.
      */
-    const needsInMemory =
-      query.openNow === true || (query.sortBy === 'distance' && hasCoordinates);
+    const needsInMemory = query.openNow === true || byDistance;
 
     if (!needsInMemory && !aiRank) {
       const [total, data] = await Promise.all([
@@ -216,8 +225,8 @@ export class RestaurantsService {
         total,
         currentPage: page,
         totalPages: Math.ceil(total / limit) || 1,
-        sortBy: query.sortBy ?? sortField,
-        order: query.order ?? 'desc',
+        sortBy: sortedBy,
+        order: sortOrder,
       };
     }
 
@@ -256,21 +265,22 @@ export class RestaurantsService {
       );
     }
 
-    if (aiRank && query.sortBy !== 'distance') {
-      if (query.order === 'asc' && query.sortBy) {
-        candidates.sort(
-          (a, b) =>
-            ((a as any)[orderField] ?? 0) - ((b as any)[orderField] ?? 0),
-        );
-      } else {
-        // Preserve the AI's relevance order by default.
-        candidates.sort(
-          (a, b) =>
-            (aiRank!.get(String(a._id)) ?? Number.MAX_SAFE_INTEGER) -
-            (aiRank!.get(String(b._id)) ?? Number.MAX_SAFE_INTEGER),
-        );
-      }
-    } else if (query.sortBy === 'distance') {
+    // The AI's relevance order holds unless the client picked another one.
+    // `diemTrungBinh` descending is not a pick: the listing page sends it with
+    // every request, so it has to mean "default" here.
+    const byAiRank =
+      aiRank !== null &&
+      !byDistance &&
+      sortField === 'diemTrungBinh' &&
+      !(query.sortBy === 'diemTrungBinh' && order === 1);
+
+    if (byAiRank) {
+      candidates.sort(
+        (a, b) =>
+          (aiRank!.get(String(a._id)) ?? Number.MAX_SAFE_INTEGER) -
+          (aiRank!.get(String(b._id)) ?? Number.MAX_SAFE_INTEGER),
+      );
+    } else if (byDistance) {
       candidates.sort((a, b) =>
         order === 1
           ? ((a as any).distance ?? Infinity) - ((b as any).distance ?? Infinity)
@@ -292,8 +302,8 @@ export class RestaurantsService {
       total,
       currentPage: page,
       totalPages: Math.ceil(total / limit) || 1,
-      sortBy: aiSortBy ?? query.sortBy ?? sortField,
-      order: query.order ?? 'desc',
+      sortBy: byAiRank ? (aiSortBy ?? sortedBy) : sortedBy,
+      order: byAiRank ? 'desc' : sortOrder,
     };
   }
 
@@ -318,8 +328,8 @@ export class RestaurantsService {
   async findSimilar(id: string, limit = 8) {
     const source = await this.findOne(id);
 
-    // Tags are stored as the string form of a Python list, e.g.
-    // "['Hồ Chí Minh', 'Quận 1', 'Phở', 'Máy lạnh']".
+    // Tags are an array of strings, e.g.
+    // ["Hồ Chí Minh", "Quận 1", "Phở", "Máy lạnh"].
     const tags = this.parseTags(source.tags);
     // The first two entries are city and district, which every neighbour
     // shares and which therefore say nothing about similarity.
@@ -332,16 +342,14 @@ export class RestaurantsService {
 
     // Never another city: when the district had too few, the fallback used to
     // be the whole country, and a Saigon page suggested a place in Huế.
+    // `$all` compares whole array elements. Best first before the cap, or a
+    // common tag would have its 400 candidates cut in arbitrary order.
     const candidates = await this.restaurantModel
       .find({
         _id: { $ne: new mongoose.Types.ObjectId(id) },
-        $and: [
-          { tags: { $regex: this.escapeRegex(descriptive[0]), $options: 'i' } },
-          ...(city
-            ? [{ tags: { $regex: `['"]${this.escapeRegex(city)}['"]`, $options: 'i' } }]
-            : []),
-        ],
+        tags: { $all: [city, descriptive[0]].filter(Boolean) },
       })
+      .sort({ diemTrungBinhAdj: -1 })
       .limit(400)
       .lean()
       .exec();
@@ -380,7 +388,7 @@ export class RestaurantsService {
     };
   }
 
-  /** Parse the stringified Python list the crawler stores in `tags`. */
+  /** Read `tags`: normally an array, but a stringified list is accepted too. */
   private parseTags(raw: unknown): string[] {
     if (Array.isArray(raw)) return raw.map(String);
     if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -457,10 +465,13 @@ export class RestaurantsService {
       userLon,
     } as QueryRestaurantsDto);
 
+    // The adjusted score, as everywhere else the site ranks places.
     const top = (page.data ?? [])
       .slice()
       .sort(
-        (a: any, b: any) => (b.diemTrungBinh ?? 0) - (a.diemTrungBinh ?? 0),
+        (a, b) =>
+          (b.diemTrungBinhAdj ?? b.diemTrungBinh ?? 0) -
+          (a.diemTrungBinhAdj ?? a.diemTrungBinh ?? 0),
       )
       .slice(0, 5);
 
@@ -529,13 +540,20 @@ export class RestaurantsService {
         .lean()
         .exec();
       // Preserve the AI's ordering, which $in does not, and carry its reasons
-      // across: hydrating from Mongo by id would otherwise drop them, and the
-      // explanation is the half of the answer the database does not hold.
+      // and distances across: hydrating from Mongo by id would otherwise drop
+      // them, and they are the half of the answer the database does not hold.
       const byId = new Map(documents.map((doc) => [String(doc._id), doc]));
       const explained = new Map(
         (response.results ?? []).map((item) => [
           item.id,
-          { reasons: item.reasons ?? [], cautions: item.cautions ?? [] },
+          {
+            reasons: item.reasons ?? [],
+            cautions: item.cautions ?? [],
+            ...(Number.isFinite(item.distance_km) &&
+            item.distance_km < AI_UNKNOWN_DISTANCE
+              ? { distance: item.distance_km }
+              : {}),
+          },
         ]),
       );
       results = ids
@@ -752,13 +770,13 @@ export class RestaurantsService {
     const decide = (values: Array<number | null>, lowerIsBetter = false) => {
       const known = values.filter((v): v is number => typeof v === 'number');
       if (known.length < 2) return null;
-      const best = lowerIsBetter ? Math.min(...known) : Math.max(...known);
-      const runnerUp = lowerIsBetter
-        ? Math.min(...known.filter((v) => v !== best))
-        : Math.max(...known.filter((v) => v !== best));
-      if (!Number.isFinite(runnerUp)) return null;
+      // The runner-up may equal the best: two places sharing the top value is
+      // a draw, whatever the third one scored.
+      const [best, runnerUp] = known.sort((a, b) =>
+        lowerIsBetter ? a - b : b - a,
+      );
       if (Math.abs(best - runnerUp) < COMPARE_TIE_MARGIN) return null;
-      return values.findIndex((v) => v === best);
+      return values.indexOf(best);
     };
 
     // The adjusted score, as everywhere else the site shows a score: on the
@@ -924,6 +942,9 @@ export class RestaurantsService {
  * number again.
  */
 const MAX_IN_MEMORY = 8000;
+
+/** What the AI service sends for "no distance": text_utils.UNKNOWN_DISTANCE. */
+const AI_UNKNOWN_DISTANCE = 9999;
 
 /** Radius for the "right now, near you" block. */
 const NEARBY_RADIUS_KM = 10;

@@ -86,7 +86,8 @@ export class QueryRestaurantsDto {
 
   @IsOptional()
   @IsIn(['asc', 'desc'])
-  order?: 'asc' | 'desc' = 'desc';
+  // No default: the service picks one, and it differs for a distance sort.
+  order?: 'asc' | 'desc';
 
   @IsOptional()
   @IsIn(['all', 'gte9', '8to9', '7to8', '6to7', 'lt6'])
