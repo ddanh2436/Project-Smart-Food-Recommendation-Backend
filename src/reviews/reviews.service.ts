@@ -130,7 +130,14 @@ export class ReviewsService {
    * One author's reviews, each with the id of its restaurant so the profile
    * can link to it (reviews only carry the restaurant's source URL).
    */
-  async findByAuthor(authorId: string, limit = 100) {
+  async findByAuthor(
+    authorId: string,
+    limit = 100,
+  ): Promise<
+    Array<
+      Review & { restaurantId: string | null; restaurantImage: string | null }
+    >
+  > {
     const reviews = await this.reviewModel
       .find({ authorId })
       .sort({ createdAt: -1 })

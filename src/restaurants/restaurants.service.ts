@@ -325,7 +325,14 @@ export class RestaurantsService {
    * the same district, and ordered by the review-count-adjusted score so the
    * suggestions are places that are actually good rather than merely similar.
    */
-  async findSimilar(id: string, limit = 8) {
+  async findSimilar(
+    id: string,
+    limit = 8,
+  ): Promise<{
+    data: Restaurant[];
+    basedOn: string[];
+    district?: string | null;
+  }> {
     const source = await this.findOne(id);
 
     // Tags are an array of strings, e.g.
@@ -400,7 +407,12 @@ export class RestaurantsService {
   }
 
   /** Restaurants near a point, for a "near me" view. */
-  async findNearby(lat: number, lon: number, radiusKm = 5, limit = 20) {
+  async findNearby(
+    lat: number,
+    lon: number,
+    radiusKm = 5,
+    limit = 20,
+  ): Promise<Array<Restaurant & { distance: number }>> {
     const candidates = await this.restaurantModel
       .find({ lat: { $exists: true }, lon: { $exists: true } })
       .limit(MAX_IN_MEMORY)
